@@ -41,7 +41,7 @@ void per_tensor_quant(int k, void* lut_scales_, void* b_) {{\n\
 #elif defined __AVX2__\n\
     __m256 max_vec = _mm256_set1_ps(0.f);\n\
     const __m256 vec_sign = _mm256_set1_ps(-0.0f);\n\
-    // #pragma unroll\n\
+    // \n\
     for (int i = 0; i < k / 8; i++) {{\n\
         __m256 vec_b = _mm256_loadu_ps(b + i * 8);\n\
         __m256 vec_babs = _mm256_andnot_ps(vec_sign, vec_b);\n\
@@ -120,7 +120,7 @@ inline void lut_ctor(int8_t* qlut, bitnet_float_type* b, bitnet_float_type* lut_
         tbl_mask[14] = 13;\n\
         tbl_mask[15] = 15;\n\
         uint8x16_t tbl_mask_q = vld1q_u8(tbl_mask);\n\
-#pragma unroll\n\
+\n\
     for (int k = 0; k < act_k / 16; ++k) {{\n\
         float32x4x2_t vec_bs_x0 = vld2q_f32(b + k * 16);\n\
         float32x4x2_t vec_bs_x1 = vld2q_f32(b + k * 16 + 8);\n\
@@ -159,7 +159,7 @@ inline void lut_ctor(int8_t* qlut, bitnet_float_type* b, bitnet_float_type* lut_
                       &(vec_lut[4]), &(vec_lut[5]), &(vec_lut[6]), &(vec_lut[7]));\n\
         Transpose_8_8(&(vec_lut[8]), &(vec_lut[9]), &(vec_lut[10]), &(vec_lut[11]),\n\
                       &(vec_lut[12]), &(vec_lut[13]), &(vec_lut[14]), &(vec_lut[15]));\n\
-#pragma unroll\n\
+\n\
         for (int idx = 0; idx < 8; idx++) {{\n\
             int8x16_t q0_s = vqtbl1q_s8(vreinterpretq_s8_s16(vec_lut[idx]), tbl_mask_q);\n\
             int8x8_t q0_low = vget_low_s8(q0_s);\n\
@@ -269,10 +269,12 @@ inline void tbl_impl_{0}(int32_t* c, int8_t* lut, uint8_t* a) {{\n\
 int32_t qgemm_lut_{0}(void* A, void* LUT, void* Scales, void* LUT_Scales, void* C) {{\n\
     alignas({1}) uint32_t CBits[BM{0}];\n\
     memset(&(CBits[0]), 0, BM{0} * sizeof(int32_t));\n\
+\n\
 #pragma unroll\n\
     for (int32_t k_outer = 0; k_outer < {2} / BBK{0}; ++k_outer) {{\n\
         tbl_impl_{0}((&(((int32_t*)CBits)[0])), (&(((int8_t*)LUT)[(k_outer * BBK{0} / 2 * 32)])), (&(((uint8_t*)A)[(k_outer * BBK{0} / 2 / 2 * BM{0})])));\n\
     }}\n\
+\n\
 #pragma unroll\n\
     for (int i = 0; i < BM{0}; i++) {{\n\
         ((bitnet_float_type*)C)[i] = (((int32_t*)CBits)[i]) / ((bitnet_float_type*)LUT_Scales)[0] * ((bitnet_float_type*)Scales)[0];\n\
@@ -321,7 +323,7 @@ void preprocessor_k(void* B, void* LUT_Scales, void* QLUT) {{\n\
 def gen_transform_code(kernel_shape):
     kernel_code = "\n\
 void ggml_bitnet_transform_tensor(struct ggml_tensor * tensor) {\n\
-    if (!(is_type_supported(tensor->type) && tensor->backend == GGML_BACKEND_TYPE_CPU && tensor->extra == nullptr)) {\n\
+    if (!(is_type_supported(tensor->type) && tensor->extra == nullptr)) {\n\
         return;\n\
     }\n\
 \n\
@@ -343,6 +345,11 @@ void ggml_bitnet_transform_tensor(struct ggml_tensor * tensor) {\n\
         bm = BM{0}_{1};\n\
         bk = BBK{0}_{1};\n\
     }}\n".format(kernel_shapes[i][0], kernel_shapes[i][1])])
+
+    kernel_code = "".join([kernel_code, "\n\
+    else {\n\
+        return;\n\
+    }\n"])
 
     kernel_code = "".join([kernel_code, "\n\
     const int n_tile_num = m / bm;\n\
@@ -378,7 +385,12 @@ if __name__ == "__main__":
         "Llama3-8B-1.58-100B-tokens"        : [[14336, 4096],
                                                [4096, 14336],
                                                [1024, 4096],
-                                               [4096, 4096]] 
+                                               [4096, 4096]],
+        # BitNet-b1.58-2B-4T: ffn_down, ffn_gate/up, attn_q/o, attn_k/v (GQA)
+        "BitNet-b1.58-2B-4T"                : [[2560, 6912],
+                                               [6912, 2560],
+                                               [2560, 2560],
+                                               [640, 2560]]
     }
     
     parser = argparse.ArgumentParser(description='gen impl')
