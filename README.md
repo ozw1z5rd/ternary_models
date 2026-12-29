@@ -9,13 +9,15 @@
 [![Demo](https://img.shields.io/badge/Online-Demo-green?logo=microsoft)](https://demo-bitnet-h0h8hcfqeqhrf5gf.canadacentral-01.azurewebsites.net/)
 [![GPU Kernel](https://img.shields.io/badge/GPU-Kernel-6F42C1?logo=github)](https://github.com/microsoft/BitNet/blob/main/gpu/README.md)
 
+</div>
+
 
 # Introduction
 
 This is a copy-and-paste of various material I found on GitHub.
-I made numerous changes, often chaotic and without thinking too much about form, with the sole goal of enabling the TL1 format for my Apple M1.
+I made numerous changes, often chaotic and without thinking too much about form, with the sole goal of enabling the TL1 format for my Apple M1. I'll cover TL2 later.
 
-In this repository you will find third-party material: the official source is Microsoft, but it also contains patches from other authors.
+In this repository you will find third-party material: the official source is Microsoft, but it also contains patches from other authors. The governing license is the one from Microsoft, and remember that it is a registered trademark. I'm citing them just to let you know who is the 'idea-owner'.
 
 I warn visitors that this repository needs cleaning up and tidying, and that for now what you find here has a single purpose:
 
@@ -23,9 +25,9 @@ I warn visitors that this repository needs cleaning up and tidying, and that for
 
 ## Why is this repository necessary?
 
-With the Microsoft repository, the model is only available in the `ggml-model-i2_s.gguf` format; TL1 is blocked, and it is exactly the format that should enable maximum optimization in terms of speed.
+With the Microsoft repository, the model is only available in the `ggml-model-i2_s.gguf` format; TL1/TL2 are blocked, and they are exactly the formats that should enable maximum optimization in terms of speed. i2_s is still usable, fits well on a GPU but not so well on CPUs.
 
-The provided instructions clearly show that the model is not used in TL1 format (Apple), much less TL2 (Intel).
+Inside the official repository, the provided instructions clearly show that the model is not used in TL1 format (Apple), much less TL2 (Intel).
 
 In fact, you will find:
 
@@ -35,9 +37,18 @@ huggingface-cli download microsoft/BitNet-b1.58-2B-4T-gguf --local-dir models/Bi
 python setup_env.py -md models/BitNet-b1.58-2B-4T -q i2_s
 ```
 
-See `-q i2_s`? Well, this should be TL1 for Apple or TL2 for Intel — too bad it is not supported. Why `i2_s`? Maximum compatibility: it works on almost all CPUs and does not require complex lookup tables (LUTs).
+See `-q i2_s`? Well, this should be TL1 for Apple or TL2 for Intel, and it would seem the problem can be solved simply with:
 
-While TL1 and TL2:
+```bash
+python setup_env.py -md models/BitNet-b1.58-2B-4T -q tl1
+```
+
+...and instead the code stops with an exception: `Not implemented`.
+
+
+Why `i2_s` format and such a preference for it? Maximum compatibility: it works on almost all CPUs and does not require complex lookup tables (LUTs).
+
+As for TL1 and TL2:
 
 | Format | Supported CPUs | Description |
 | ------ | -------------- | ----------- |
@@ -46,27 +57,14 @@ While TL1 and TL2:
 
 The `i2_s` (or `I2_S`) parameter indicates a specific quantization format and compute kernel introduced by Microsoft BitNet.cpp.
 
-The examples in the official repository did not work as expected, and in the end a number of changes were necessary.
 
-However, the bitnet.cpp inference engine supports 3 types of kernels: `i2_s`, `tl1`, and `tl2`.
+The examples in the official repository did not work as expected, and in the end a number of changes were necessary. The bitnet.cpp inference engine already supports 3 types of kernels: `i2_s`, `tl1`, and `tl2`.
 
-It would seem the problem can be solved simply with:
+This is where my work begins: making it possible for a ternary model, downloadable from Hugging Face, to be converted into TL1 format so it can be processed in an optimized way on Apple and, more generally speaking, on ARM.
 
-```bash
-python setup_env.py -md models/BitNet-b1.58-2B-4T -q tl1
-```
+## Why should TL1 and TL2 be preferable solutions?
 
-...and instead the code stops with an exception: `Not implemented`.
-
-This is where my work begins: making it possible for a ternary model, downloadable from Hugging Face, to be converted into TL1 format so it can be processed in an optimized way on Apple.
-
-## Why should TL1 and TL2 be a preferable solution?
-
----
-
-# NOTES: QUANTIZATION KERNELS IN BITNET.CPP (I2_S vs TL1 vs TL2)
-
-## 1. General Overview
+### NOTES: QUANTIZATION KERNELS IN BITNET.CPP (I2_S vs TL1 vs TL2)
 
 In ternary models (1.58-bit), each weight can only take three values: `{-1, 0, +1}`. The bitnet.cpp framework uses three different compute kernels to perform CPU calculations efficiently: `I2_S`, `TL1`, and `TL2`.
 
@@ -74,7 +72,7 @@ In ternary models (1.58-bit), each weight can only take three values: `{-1, 0, +
 - **TL1 (Table Lookup 1)**: optimized for ARM architectures (e.g. Apple Silicon).
 - **TL2 (Table Lookup 2)**: optimized for x86 architectures (Intel/AMD).
 
-## 2. How TL1 Optimization Works (Table Lookup)
+#### How TL1 Optimization Works (Table Lookup)
 
 The TL1 kernel eliminates multiplications by replacing them with an instant lookup in a precomputed table stored in the CPU's vector registers (SIMD instructions such as ARM NEON).
 
@@ -84,7 +82,7 @@ The 3 key steps of TL1:
 - **b) Bit-packing:** groups 2 ternary weights into a single index (from 0 to 8), occupying only 4 bits total (since 2⁴ = 16 > 9).
 - **c) Hardware lookup:** instead of multiplying, uses a vector instruction (e.g. `tbl` on ARM) to extract the result directly from the table.
 
-## 3. Practical Calculation Example with TL1
+#### Practical Calculation Example with TL1
 
 Input data:
 
@@ -118,7 +116,7 @@ Step 2 — Execution:
 - The weight pair `[+1, -1]` is encoded in memory as Index 5 (4 bits).
 - The CPU reads index 5, looks it up in the table, and extracts `-15` directly.
 
-## 4. Main Advantages of TL1
+#### Main Advantages of TL1
 
 - **Zero multiplications:** lookup instructions are much faster and more energy-efficient.
 - **SIMD parallelism:** on ARM NEON a single instruction reads up to 16 indices in parallel (processing 32 weights in a single cycle).
@@ -126,10 +124,10 @@ Step 2 — Execution:
 
 ---
 
-Everything except simple.
-It was hard to get BitNet-b1.58-2B-4T working, and much work is still to be done.
+Anything but simple.
+It was hard to get BitNet-b1.58-2B-4T working in TL1 format, and much work is still to be done.
 
-Is there a gain?
+Anyway, is there a gain?
 
 ```bash
 build/bin/llama-cli -m models/BitNet-b1.58-2B-4T/ggml-model-i2_s.gguf --jinja --chat-template-file bitnet.jinja -p "the capital of France is " -cnv -c 2048 -n -1  --temp 0.5
@@ -144,7 +142,7 @@ The capital of France is Paris.
 ```
 
 ```bash
-build/bin/llama-cli -m models/BitNet-b1.58-2B-4T/ggml-model-tl1.gguf --jinja --chat-templae--file bitnet.jinja -p "the capital of France is " -cnv -c 2048 -n -1  --temp 0.5
+build/bin/llama-cli -m models/BitNet-b1.58-2B-4T/ggml-model-tl1.gguf --jinja --chat-template-file bitnet.jinja -p "the capital of France is " -cnv -c 2048 -n -1  --temp 0.5
 ```
 
 ```text
@@ -157,13 +155,16 @@ The capital of France is Paris.
 
 **+35.28%**
 
-Not bad, not to mention battery life and the fact that ARM is everywhere (compressed Raspberry Pis).
+Not bad, not to mention battery life and the fact that ARM is everywhere (including Raspberry-Pis).
+
+So, YES, it has been worth the pain.
 
 Be aware that we are talking about a dense model with 2 billion parameters, and we are using ONLY the processor. It is unlikely that DeepSeek Flash could run this way, but it certainly opens the door to numerous models that become decidedly usable without a GPU.
 
 
 
-</div>
+
+
 
 <div align="left">
 
