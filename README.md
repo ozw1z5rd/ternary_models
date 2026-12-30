@@ -159,6 +159,23 @@ So, YES, it has been worth the pain.
 
 Be aware that we are talking about a dense model with 2 billion parameters, and we are using ONLY the processor. It is unlikely that DeepSeek Flash could run this way, but it certainly opens the door to numerous models that become decidedly usable without a GPU.
 
+## Differences from Microsoft repository
+
+This repository (`ozw1z5rd/ternary_models`) is a fork of the official [microsoft/BitNet](https://github.com/microsoft/BitNet) repository, based on upstream commit `0b341e5`. On top of the Microsoft code it adds:
+
+- **TL1 support on Apple Silicon (ARM)**:
+  - `setup_env.py`: enables `-DBITNET_ARM_TL1=ON` on arm64 and, for `-q tl1`, repacks an existing `ggml-model-i2_s.gguf` into TL1 through the new `utils/convert-i2s-to-tl1.py`; fixes the codegen shapes for `BitNet-b1.58-2B-4T`.
+  - `include/kernel_config.ini` and `include/bitnet-lut-kernels.h`: regenerated for the 2B-4T tensor shapes (`2560×6912`, `6912×2560`, `2560×2560`, `640×2560`).
+  - `src/ggml-bitnet-lut.cpp` and `utils/codegen_tl1.py`: updated TL1 runtime/preprocessing, including looping over batch columns so prompt processing works.
+  - `bitnet.jinja`: chat template included.
+- **Patch queue for the `llama.cpp` submodule**: `patches/llama.cpp/0001`–`0005`, applied automatically at configure time by `cmake/ApplyLlamaPatches.cmake` (option `BITNET_APPLY_LLAMA_PATCHES`, default `ON`). They cover the I2_S build fix, the ARM NEON kernel with canonical layout, squared-ReLU FFN, canonical I2_S quantization, and the `llama-bpe` pre-tokenizer fallback. See [Patches to `llama.cpp`](#patches-to-llamacpp).
+- **macOS build fixes** (`CMakeLists.txt`): static libraries by default on Apple and CPU-only build (Metal and BLAS/Accelerate disabled by default), fixing link and runtime failures on macOS arm64.
+- **I2_S correctness tests**: `utils/i2s_gate/` (end-to-end comparison against the `mlx_lm` reference) and `utils/i2s_kernel_test/`.
+- **Documentation**: `docs/macos-arm64.md`, `docs/tl1-macos-arm64.md`, and an expanded `README.md` (introduction, TL1/TL2 notes, patch documentation).
+- **Local models only**: `models/*` is gitignored and not part of the repository; local `ggml-model-i2_s.gguf` and `ggml-model-tl1.gguf` files must be downloaded or generated separately (the TL1 GGUF is not distributed by Microsoft).
+
+Everything else (models, kernels, scripts) is the original Microsoft code and retains its license.
+
 ## Patches to `llama.cpp`
 
 `3rdparty/llama.cpp` is a git submodule pinned to Microsoft's fork (detached HEAD at `390c30775`). All the changes needed to build and run BitNet in TL1/I2_S format on Apple Silicon are kept in the working tree of that submodule, which means they would be lost on any `git submodule update` or fresh clone. To make them persistent, reviewable, and reproducible, every change has been exported as a patch in [`patches/llama.cpp/`](patches/llama.cpp/).
