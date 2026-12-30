@@ -82,37 +82,50 @@ The 3 key steps of TL1:
 
 #### Practical Calculation Example with TL1
 
-Input data:
+Input data (this toy example uses each ternary value exactly once; in a real weight tensor the same value appears many times):
 
-- Activations (A): `[10, 25]`
-- Ternary weights (W): `[+1, -1]`
+- Activations (A): `[10, 25, 4]`
+- Ternary weights (W): `[-1, 0, +1]` — BitNet b1.58 weights are ternary: `{-1, 0, +1}` (the original 1-bit BitNet used only `{-1, +1}`)
 
 **Traditional method (I2_S):**
 
 Unpack the weights and perform multiplications and sums:
 
 ```text
-(10 * +1) + (25 * -1) = 10 - 25 = -15
+(10 * -1) + (25 * 0) + (4 * +1) = -10 + 0 + 4 = -6
 ```
 
 **TL1 method:**
 
+TL1 processes two weights at a time; each pair is packed into a 4-bit index with `index = (w0 * 3 + w1) + 4`, where `w0, w1 ∈ {-1, 0, +1}`. Because the example has an odd number of weights, the last weight is paired with a zero padding weight (real BitNet dimensions are always multiples of 128, so no padding is needed in practice).
+
 Step 1 — Building the table for the activations:
+
+For the first pair `[10, 25]`, all 3² = 9 combinations are precomputed:
 
 ```text
 Index 0 -> [-1, -1] = -10 - 25 = -35
 Index 1 -> [-1,  0] = -10 +  0 = -10
 Index 2 -> [-1, +1] = -10 + 25 = +15
-...
-Index 5 -> [+1, -1] = +10 - 25 = -15
-...
+Index 3 -> [ 0, -1] =   0 - 25 = -25
+Index 4 -> [ 0,  0] =   0 +  0 =   0
+Index 5 -> [ 0, +1] =   0 + 25 = +25
+Index 6 -> [+1, -1] = +10 - 25 = -15
+Index 7 -> [+1,  0] = +10 +  0 = +10
 Index 8 -> [+1, +1] = +10 + 25 = +35
+```
+
+The second pair `[4, 0]` (activation `4` plus zero padding) gets the same 9-entry table; the relevant entry is:
+
+```text
+Index 7 -> [+1, 0] = +4 + 0 = +4
 ```
 
 Step 2 — Execution:
 
-- The weight pair `[+1, -1]` is encoded in memory as Index 5 (4 bits).
-- The CPU reads index 5, looks it up in the table, and extracts `-15` directly.
+- The weight pair `[-1, 0]` is encoded as Index 1 (4 bits); the lookup gives `-10`.
+- The remaining weight pair `[+1, 0]` is encoded as Index 7 (4 bits); the lookup gives `+4`.
+- The CPU sums the pair results: `-10 + +4 = -6`, the same value as I2_S, with zero multiplications.
 
 #### Main Advantages of TL1
 
@@ -158,6 +171,161 @@ Not bad, not to mention battery life and the fact that ARM is everywhere (includ
 So, YES, it has been worth the pain.
 
 Be aware that we are talking about a dense model with 2 billion parameters, and we are using ONLY the processor. It is unlikely that DeepSeek Flash could run this way, but it certainly opens the door to numerous models that become decidedly usable without a GPU.
+
+## Quick Start: TL1 on Apple Silicon (macOS arm64)
+
+Complete path from a clean checkout to running `BitNet-b1.58-2B-4T` in **TL1** format on CPU. Verified on macOS arm64 (Apple M1, 4 threads). All commands are run from the repository root.
+
+### Requirements
+
+- Apple Silicon Mac (arm64), Xcode Command Line Tools (`clang`, `clang++`), CMake >= 3.22, git, Python >= 3.10 with `pip`.
+- About 4 GB of free disk space (build tree plus the input and output GGUFs, ~1.1 GiB each).
+- Python packages: `numpy` and `gguf` are installed automatically from the submodule by `setup_env.py`; `huggingface_hub` is only needed for the model download.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+pip install huggingface_hub   # only needed for the download step
+```
+
+### 1. Clone the repository with its submodule
+
+```bash
+git clone --recursive git@github.com:ozw1z5rd/ternary_models.git cpp-bitnet
+cd cpp-bitnet
+```
+
+If you already cloned it, make sure the submodule is present:
+
+```bash
+git submodule update --init --recursive
+```
+
+### 2. Download the official I2_S GGUF
+
+As in the Microsoft instructions, download the official `microsoft/BitNet-b1.58-2B-4T-gguf` model (about 1.2 GB). Microsoft does not distribute a TL1 GGUF: TL1 is produced locally in step 3 from this I2_S file.
+
+```bash
+huggingface-cli download microsoft/BitNet-b1.58-2B-4T-gguf \
+    --local-dir models/BitNet-b1.58-2B-4T
+```
+
+(With newer `huggingface_hub` releases the equivalent command is `hf download ...`.) If `models/BitNet-b1.58-2B-4T/ggml-model-i2_s.gguf` already exists, skip this step.
+
+### 3. Generate TL1 kernels, build, and convert the model
+
+```bash
+python setup_env.py -md models/BitNet-b1.58-2B-4T -q tl1
+```
+
+This single command:
+
+1. installs `gguf` from `3rdparty/llama.cpp/gguf-py`;
+2. runs `utils/codegen_tl1.py --model BitNet-b1.58-2B-4T --BM 320,384,320,160 --BK 128,64,128,64 --bm 64,64,64,32`, generating `include/bitnet-lut-kernels.h` and `include/kernel_config.ini` for the 2B-4T tensor shapes;
+3. configures CMake with `-DBITNET_ARM_TL1=ON` (patches in `patches/llama.cpp/` are applied automatically; on macOS the build is CPU-only and static by default) and builds all tools — note that `setup_env.py` builds without `-j`, which takes about 7–8 minutes on an M1;
+4. converts `models/BitNet-b1.58-2B-4T/ggml-model-i2_s.gguf` into `models/BitNet-b1.58-2B-4T/ggml-model-tl1.gguf` with `utils/convert-i2s-to-tl1.py`.
+
+The conversion is a lossless repack of the 210 I2_S tensors and verifies itself. `logs/convert_i2s_to_tl1.log` must end with:
+
+```text
+output: models/BitNet-b1.58-2B-4T/ggml-model-tl1.gguf (332 tensors, 210 TL1, 0 I2_S)
+OK: lossless I2_S -> TL1 conversion (round-trip verified)
+```
+
+### 4. Run the TL1 model
+
+```bash
+./build/bin/llama-completion \
+    -m models/BitNet-b1.58-2B-4T/ggml-model-tl1.gguf \
+    -ngl 0 -t 4 \
+    -p "The capital of France is" \
+    -n 16 -no-cnv --temp 0
+```
+
+Expected output (greedy, 4 threads):
+
+```text
+The capital of France is Paris. Paris is a city that is known for its rich history, culture,
+```
+
+`-ngl 0` forces CPU execution (there are no Metal kernels for TL1, and the macOS build is CPU-only by default). Adjust `-t` to your number of cores. `llama-cli`, `llama-bench`, and `llama-server` use the same model and CPU path.
+
+### Manual equivalent of step 3
+
+Use this if you prefer a parallel build (`setup_env.py` builds serially):
+
+```bash
+# Python dependency for the converter (same package setup_env.py installs)
+pip install 3rdparty/llama.cpp/gguf-py
+
+# 1. Generate TL1 kernels and tiling config for BitNet-b1.58-2B-4T
+python utils/codegen_tl1.py --model BitNet-b1.58-2B-4T \
+    --BM 320,384,320,160 --BK 128,64,128,64 --bm 64,64,64,32
+
+# 2. Configure (patches/llama.cpp applied automatically, CPU-only static build on macOS)
+cmake -B build -DBITNET_ARM_TL1=ON \
+    -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+    -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_EXAMPLES=ON \
+    -DLLAMA_BUILD_COMMON=ON -DLLAMA_BUILD_SERVER=ON
+
+# 3. Build (parallel)
+cmake --build build --config Release -j "$(sysctl -n hw.ncpu)"
+
+# 4. Convert official I2_S GGUF to TL1 (lossless repack + round-trip verification)
+python utils/convert-i2s-to-tl1.py \
+    models/BitNet-b1.58-2B-4T/ggml-model-i2_s.gguf \
+    models/BitNet-b1.58-2B-4T/ggml-model-tl1.gguf
+```
+
+### Notes
+
+- `tokenizer.ggml.pre is missing; assuming 'llama-bpe' ...` is expected for the official GGUF (patch `0005`); `no usable GPU found` is expected for the CPU-only build.
+- The compiled `include/bitnet-lut-kernels.h`, `include/kernel_config.ini`, and the TL1 GGUF must always match. If you change `BM`/`BK`/`bm`, regenerate the kernels, rebuild, and **reconvert** the model.
+- TL1 and I2_S GGUFs are not interchangeable: use `ggml-model-tl1.gguf` only with a binary built with `BITNET_ARM_TL1=ON` and the matching config.
+- Detailed notes and troubleshooting: [`docs/tl1-macos-arm64.md`](docs/tl1-macos-arm64.md) and [`docs/macos-arm64.md`](docs/macos-arm64.md).
+
+### Perplexity check on WikiText-2
+
+`utils/test_perplexity.py` evaluates model quality (perplexity) with `build/bin/llama-perplexity` on CPU (`-ngl 0`), on any dataset stored as `data/<dataset>/test.txt`. The datasets are not part of this repository.
+
+For the standard WikiText-2 test set, use the helper script shipped in the `llama.cpp` submodule (`wget`/`curl` + `unzip` required). It downloads `wikitext-2-raw-v1.zip` from the `ggml-org/ci` Hugging Face dataset, extracts `wikitext-2-raw/wiki.test.raw`, and then you copy it to the path expected by `test_perplexity.py`:
+
+```bash
+# Download and extract WikiText-2 (creates 3rdparty/llama.cpp/wikitext-2-raw/wiki.test.raw)
+(cd 3rdparty/llama.cpp && sh scripts/get-wikitext-2.sh)
+
+# Place it where utils/test_perplexity.py looks for datasets
+mkdir -p data/wikitext-2
+cp 3rdparty/llama.cpp/wikitext-2-raw/wiki.test.raw data/wikitext-2/test.txt
+```
+
+Alternatively, download the `test` split of [`Salesforce/wikitext`](https://huggingface.co/datasets/Salesforce/wikitext) (`wikitext-2-raw-v1`, `text` column, ~1.23 MB / 2891 lines) and save it directly as `data/wikitext-2/test.txt`.
+
+Run the quick comparison for I2_S and TL1:
+
+```bash
+# I2_S reference
+python utils/test_perplexity.py \
+    -m models/BitNet-b1.58-2B-4T/ggml-model-i2_s.gguf \
+    -d data -t 8 -c 512 -q -o /tmp/ppl-quick-i2s
+
+# TL1 repacked model
+python utils/test_perplexity.py \
+    -m models/BitNet-b1.58-2B-4T/ggml-model-tl1.gguf \
+    -d data -t 8 -c 512 -q -o /tmp/ppl-quick-tl1
+```
+
+`-q` (quick mode) uses only the first 4096 characters of `test.txt` and caps the context to 128 tokens; omit `-q` for the full WikiText-2 test set (several hours on CPU). Results are printed and saved as `.csv` and `.log` files in the output directory. Use `-t` for the thread count, `-c` for the context size, and `--test-embeddings` to also compare embedding quantization types.
+
+Quick-mode results measured on macOS arm64 (Apple M1, 8 threads, CPU-only, 7 chunks, context 128):
+
+| Model | Perplexity (WikiText-2, quick) | Time |
+|---|---:|---:|
+| `ggml-model-i2_s.gguf` | 21.7191 ± 3.4826 | 23.80 s |
+| `ggml-model-tl1.gguf` | 21.7307 ± 3.4882 | 48.02 s |
+
+Lower perplexity is better. The two formats agree within 0.05%, as expected from the lossless I2_S → TL1 repack (same ternary weights and scales). TL1 is slower in this test because perplexity is dominated by prompt processing (prefill) with batch > 1, where the TL1 wrapper builds the LUT for each column sequentially; the TL1 speedup shows up during single-token decode.
 
 ## Differences from Microsoft repository
 
