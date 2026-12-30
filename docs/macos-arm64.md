@@ -99,6 +99,12 @@ ggml.c:1789: GGML_ASSERT(view_src == NULL || data_size == 0 || data_size + view_
   ggml_view_tensor <- ggml_backend_sched_split_graph <- ggml_backend_sched_reserve <- llama_init_from_model
 ```
 
-Not done here: Windows / Linux builds (the `BUILD_SHARED_LIBS` default is Apple-only), the TL1 path
-(`-DBITNET_ARM_TL1=ON` needs model-specific generated kernels), and the upstream PR #635 `tensor->backend`
-guard (this ggml has no `tensor->backend` / `GGML_BACKEND_TYPE_CPU`, so it would not compile).
+TL1 on Apple Silicon is enabled by default in `setup_env.py` (`-DBITNET_ARM_TL1=ON`); `utils/codegen_tl1.py`
+knows `BitNet-b1.58-2B-4T` (4 shapes including the GQA kv projection) and
+`utils/convert-i2s-to-tl1.py` repacks an existing `ggml-model-i2_s.gguf` into `ggml-model-tl1.gguf`
+losslessly (round-trip verified, scale taken from the I2_S tail). The generated header no longer uses the
+`tensor->backend` / `GGML_BACKEND_TYPE_CPU` guard. `ggml_bitnet_can_mul_mat` also loops over batch columns,
+so prompt processing works with TL1 (one LUT build per token; decode is the fast path).
+
+Not done here: Windows / Linux builds (the `BUILD_SHARED_LIBS` default is Apple-only), the upstream PR #635
+`tensor->backend` guard (this ggml has no `tensor->backend` / `GGML_BACKEND_TYPE_CPU`).

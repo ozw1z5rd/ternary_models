@@ -159,10 +159,63 @@ So, YES, it has been worth the pain.
 
 Be aware that we are talking about a dense model with 2 billion parameters, and we are using ONLY the processor. It is unlikely that DeepSeek Flash could run this way, but it certainly opens the door to numerous models that become decidedly usable without a GPU.
 
+## Patches to `llama.cpp`
 
+`3rdparty/llama.cpp` is a git submodule pinned to Microsoft's fork (detached HEAD at `390c30775`). All the changes needed to build and run BitNet in TL1/I2_S format on Apple Silicon are kept in the working tree of that submodule, which means they would be lost on any `git submodule update` or fresh clone. To make them persistent, reviewable, and reproducible, every change has been exported as a patch in [`patches/llama.cpp/`](patches/llama.cpp/).
 
+The patches are the source of truth; the submodule working tree already has all of them applied. Applying the five patches in numeric order to a clean submodule checkout reproduces the modified tree exactly.
 
+### Applying the patches
 
+```bash
+cd 3rdparty/llama.cpp
+for p in ../../patches/llama.cpp/*.patch; do git apply "$p"; done
+```
+
+Order matters: `0004` builds on top of `0002` (both touch `ggml/src/ggml-cpu/quants.c`). To revert them, apply the same patches in reverse order with `git apply -R`.
+
+### Patch index
+
+| Patch | Files touched | Purpose |
+| ----- | ------------- | ------- |
+| [`0001-ggml-cpu-declare-src1_cont-in-I2_S-fast-path.patch`](patches/llama.cpp/0001-ggml-cpu-declare-src1_cont-in-I2_S-fast-path.patch) | `ggml/src/ggml-cpu/ggml-cpu.c` | Build fix |
+| [`0002-ggml-cpu-i2_s-NEON-kernel-canonical-layout.patch`](patches/llama.cpp/0002-ggml-cpu-i2_s-NEON-kernel-canonical-layout.patch) | `ggml/src/ggml-cpu/quants.c` | ARM NEON I2_S kernel + canonical layout |
+| [`0003-bitnet-b158-ffn-squared-relu.patch`](patches/llama.cpp/0003-bitnet-b158-ffn-squared-relu.patch) | `src/models/bitnet.cpp` | Correct FFN activation (ReLU²) |
+| [`0004-i2_s-llama-quantize-canonical-layout.patch`](patches/llama.cpp/0004-i2_s-llama-quantize-canonical-layout.patch) | `ggml/src/ggml-cpu/quants.c`, `ggml/src/ggml-quants.c`, `src/llama-quant.cpp`, `tools/quantize/quantize.cpp` | Canonical I2_S quantization + `I2_S` option |
+| [`0005-bitnet-b158-default-llama-bpe-pre-tokenizer.patch`](patches/llama.cpp/0005-bitnet-b158-default-llama-bpe-pre-tokenizer.patch) | `src/llama-vocab.cpp` | Default `llama-bpe` pre-tokenizer |
+
+### 0001 — Declare `src1_cont` in the I2_S fast path
+
+The I2_S fast path in `ggml-cpu.c` used `src1_cont` without declaring it. The patch adds the missing `const bool src1_cont = ggml_is_contiguous(src1);` declaration so the file compiles and the column stride is chosen correctly for contiguous versus non-contiguous `src1`.
+
+### 0002 — NEON I2_S kernel and canonical interleaved layout
+
+Adds an ARM NEON implementation of `ggml_vec_dot_i2_i8_s_1x1` for the canonical **interleaved** I2_S layout — the same layout and raw-code convention (`0/1/2`, with callers subtracting `act_sums` to undo the +1 offset) used by the AVX2 kernel:
+
+- within each 32-byte (128-element) superblock, byte `b` holds elements `{b, b+32, b+64, b+96}` at bit positions `6, 4, 2, 0`;
+- uses `vdotq_s32` when `__ARM_FEATURE_DOTPROD` is available (Apple Silicon), with a widening `vmull_s8`/`vmlal_s8` fallback;
+- supports both calling conventions (`by == 0`: `nrc` weight rows; `by != 0`: `nrc` activation columns);
+- rewrites the scalar fallback to parse the same interleaved layout and raw codes instead of the previous inconsistent mapping;
+- adds `GGML_ASSERT((n & 127) == 0)` because the kernel addresses full 128-element superblocks while storage is only `n/4` bytes; a non-multiple `n` would read out of bounds. All BitNet I2_S dimensions are multiples of 128.
+
+This is the patch that makes BitNet I2_S inference fast on Apple Silicon.
+
+### 0003 — Correct BitNet b1.58 FFN activation (squared ReLU)
+
+The BitNet b1.58 2B-4T model (`BitNetForCausalLM`) uses `hidden_act = relu2` on the gate branch: `down(ffn_sub_norm(relu(gate)^2 * up))`. The original graph used `LLM_FFN_SILU`, which is reported to cause an approximately 6x perplexity regression (microsoft/BitNet#588). The patch selects `LLM_FFN_RELU_SQR` for the `LLM_ARCH_BITNET_B158` architecture and keeps `LLM_FFN_SILU` for other architectures.
+
+### 0004 — Canonical I2_S layout in `llama-quantize`
+
+Makes the quantization side match the canonical layout used by dequantization and the vector kernels:
+
+- `quantize_i2_s` (`ggml-cpu/quants.c`): writes packed codes in 32-byte groups per 128 elements (byte `gp` holds elements `gp, 32+gp, 64+gp, 96+gp` at bits `6, 4, 2, 0`), replaces the bare scale write with a deterministic 32-byte trailer (zeroed then the `float` scale copied in), and asserts `n_per_row % 128 == 0`;
+- `llama-quant.cpp`: adds the missing `GGML_TYPE_I2_S` mapping in `llama_ftype_get_default_type`; since I2_S stores a single per-tensor scale after the packed data, the tensor is quantized in one call with no row chunking, no threading, and no expert slicing, and 2D-only tensors are enforced;
+- `ggml-quants.c`: allows `GGML_TYPE_I2_S` in `ggml_validate_row_data` (no float lanes to validate);
+- `tools/quantize/quantize.cpp`: exposes the `I2_S` option (`LLAMA_FTYPE_MOSTLY_I2_S`, 2 bpw ternary quantization for weights that are already ternary × scale).
+
+### 0005 — Default `llama-bpe` pre-tokenizer for BitNet b1.58
+
+The official BitNet b1.58 2B-4T GGUF ships the Llama-3 BPE vocabulary (128256 tokens, 280147 merges, identical merge table) but no `tokenizer.ggml.pre` key. Without it, llama.cpp falls back to the generic regex, which splits text differently from the Llama-3 tokenizer used during training. When `tokenizer_pre` is empty, the patch checks that the architecture is `bitnet-b1.58` and the token/merge counts match the Llama-3 vocabulary, then assumes `llama-bpe` with a warning. Files that cannot be identified as that tokenizer keep the original warning and fallback.
 
 <div align="left">
 
